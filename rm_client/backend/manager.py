@@ -21,6 +21,7 @@ from dataclasses import replace
 from typing import Any, Callable
 
 from ..model import RobotState
+from ..com_port_config import load_com_port_config
 from ..video_sources import video_source_notice
 from ..lifecycle import LifecycleCompletion, LifecycleSnapshot, TeardownTask
 from .lifecycle import ScenarioRequest, ShutdownCompletion, emit_lifecycle_event
@@ -131,8 +132,17 @@ class BackendManager:
         )
         self.udp = RmVideoBackend(host="127.0.0.1", port=3334)
         self.udp.legacy_control_enabled = True
+        self._com_port_config = load_com_port_config()
+        if self._com_port_config.override_enabled:
+            self.udp.configure_legacy_receiver(
+                self._com_port_config.legacy_video_channel,
+                port=self._com_port_config.legacy_video_port,
+                baudrate=self._com_port_config.legacy_video_baudrate,
+            )
         self.serial = RmSerialBackend(port="Stub", baud=115200, mock_writes=True, safety=self.safety)
-        self.controller_angles = ControllerAngleRelay()
+        self.controller_angles = ControllerAngleRelay(
+            baudrate=self._com_port_config.angle_baudrate if self._com_port_config.override_enabled else 115200
+        )
         # 队内 StandardRobot++ 0x5A 链路。与 referee 串口是两条独立物理链路：
         # 那条走官方 0xA5 裁判帧，这条走机器人自己的上位机协议。
         self.polar = PolarLinkTransport(
@@ -555,6 +565,7 @@ class BackendManager:
         if request.mqtt_autostart:
             self.mqtt.start()
         if self._active_video_source in {"shark udp", "udp", "udp hevc", "hevc", "h265", "legacy vt02 udp", "legacy official bridge"}:
+            self._video_source_request = VideoSourceRequest(self._active_video_source, True)
             self.udp.start()
         if request.synchronous_start:
             self.serial.start()

@@ -70,13 +70,33 @@ class RmVideoBackend(UDPVideoReceiver):
         # 单独使用 UDP 诊断器仍只监听；终端 BackendManager 显式启用接收端控制。
         self.legacy_control_enabled = False
         self.legacy_channel = 1
+        self.legacy_port = "Auto"
+        self.legacy_baudrate = 961200
         self.legacy_control: LegacyReceiverControl | None = None
+        self._legacy_retry_at = 0.0
+        self._legacy_ready_since = 0.0
+        self._legacy_last_resync_at = 0.0
+        self._legacy_resync_attempts = 0
 
-    def configure_legacy_receiver(self, channel: int) -> None:
-        """设置接收信道；运行中的所有者由 poll_connection 撤销后重建。"""
+    def configure_legacy_receiver(
+        self,
+        channel: int,
+        *,
+        port: str | None = None,
+        baudrate: int | None = None,
+    ) -> None:
+        """设置接收信道与串口参数；运行中的所有者由 poll_connection 撤销后重建。"""
         if isinstance(channel, bool) or not isinstance(channel, int) or channel not in CHANNEL_FREQUENCIES:
             raise ValueError("Legacy receiver channel must be 1..6")
         self.legacy_channel = channel
+        if port is not None:
+            clean_port = str(port).strip() or "Auto"
+            self.legacy_port = clean_port
+        if baudrate is not None:
+            rate = int(baudrate)
+            if not 1200 <= rate <= 3_000_000:
+                raise ValueError("Legacy receiver baudrate out of range")
+            self.legacy_baudrate = rate
 
     def receiver_status(self) -> dict[str, Any]:
         """返回接收端值快照，调用方不获取串口所有者。"""
@@ -92,8 +112,10 @@ class RmVideoBackend(UDPVideoReceiver):
         if self.running or not self.cleanup_complete:
             raise RuntimeError("Previous video owner must close before changing ingress")
         # 契约切换时重建已关闭的解码槽，避免旧图传的非 IDR 策略泄漏到其他视频源。
-        decoder = ContinuousMjpegDecoder("h265")
-        recovery = AnnexBRecoveryGate("h265")
+        legacy = mode in {"legacy-vt02-h264", "legacy-official-bridge"}
+        codec_name = "h264" if legacy else "h265"
+        decoder = ContinuousMjpegDecoder(codec_name, allow_h264_non_idr=legacy)
+        recovery = AnnexBRecoveryGate(codec_name, allow_h264_non_idr=legacy)
         self.ingress_mode = mode
         self._h265_generation += 1
         self.h265_decoder = decoder
@@ -157,6 +179,10 @@ class RmVideoBackend(UDPVideoReceiver):
         # UDP 的 bind 在接收线程内完成。等 poll_connection 确认监听成功后
         # 再打开 COM，避免 8080 被占用时仍改变接收端配置。
         self.legacy_control = None
+        self._legacy_retry_at = 0.0
+        self._legacy_ready_since = 0.0
+        self._legacy_last_resync_at = 0.0
+        self._legacy_resync_attempts = 0
         super().start()
 
     def poll_connection(self) -> None:
@@ -170,7 +196,9 @@ class RmVideoBackend(UDPVideoReceiver):
         """
         now = time.perf_counter()
         if (self.legacy_control is not None and self.running
-                and self.legacy_control.channel != self.legacy_channel):
+                and (self.legacy_control.channel != self.legacy_channel
+                     or getattr(self.legacy_control, "_configured_port", "Auto") != self.legacy_port
+                     or getattr(self.legacy_control, "_baudrate", 961200) != self.legacy_baudrate)):
             self.request_stop()
             self._connection_recovering = True
             self._connection_retry_at = now
@@ -190,9 +218,43 @@ class RmVideoBackend(UDPVideoReceiver):
         if status.pending:
             return
         ingress = self.ingress_stats()
+        if (self.running and ingress["listening"] and self.legacy_control is not None
+                and self.ingress_mode == "legacy-vt02-h264" and self.legacy_control_enabled):
+            lr_stats = self.legacy_control.stats()
+            if lr_stats.get("state") == "error" and self.legacy_control.cleanup_complete:
+                # 接收端串口暂被占用、拔插或超时退出后自动有界重连，不永久卡死。
+                if self._legacy_retry_at <= 0.0:
+                    self._legacy_retry_at = now + 2.0
+                elif now >= self._legacy_retry_at:
+                    self.legacy_control = None
+                    self._legacy_retry_at = 0.0
+                    self._legacy_ready_since = 0.0
+            else:
+                self._legacy_retry_at = 0.0
+                accepted_pkts = int(ingress["accepted_packets"])
+                if accepted_pkts > 0:
+                    self._legacy_ready_since = 0.0
+                    self._legacy_resync_attempts = 0
+                elif lr_stats.get("ready"):
+                    if self._legacy_ready_since <= 0.0:
+                        self._legacy_ready_since = now
+                    elif (now - self._legacy_ready_since >= 4.0
+                          and self._legacy_resync_attempts < 3
+                          and now - self._legacy_last_resync_at >= 5.0):
+                        # 冷启动/断电重上电后若串口已回读匹配频率但无 UDP 流，主动补发一次 SET_CONFIG。
+                        self.legacy_control.request_resync()
+                        self._legacy_resync_attempts += 1
+                        self._legacy_last_resync_at = now
         if (self.running and ingress["listening"] and self.legacy_control is None
                 and self.ingress_mode == "legacy-vt02-h264" and self.legacy_control_enabled):
-            self.legacy_control = LegacyReceiverControl(self.legacy_channel)
+            if self.legacy_port.lower() == "auto" and self.legacy_baudrate == 961200:
+                self.legacy_control = LegacyReceiverControl(self.legacy_channel)
+            else:
+                self.legacy_control = LegacyReceiverControl(
+                    self.legacy_channel,
+                    port=self.legacy_port,
+                    baudrate=self.legacy_baudrate,
+                )
             try:
                 self.legacy_control.start()
             except Exception:

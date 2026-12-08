@@ -1220,9 +1220,17 @@ class PolarRMWindow(TextMetricsMixin, CombatTargetHudMixin, EspWireframeMixin, M
             QTimer.singleShot(0, self.prewarm_gpu_clickgui_resources)
         elif (gpu_presented and self._gpu_prewarm_jobs_pending is not None
               and not self._gpu_prewarm_timer.isActive()):
-            # A hide or temporary invalid context pauses, rather than wedges,
-            # the generator. Resume only after a successful visible GPU frame.
-            self._gpu_prewarm_timer.start(16)
+            native_menu = getattr(self, "_endfield_menu", None)
+            native_initializing = (
+                native_menu is not None
+                and getattr(native_menu, "attempted", False)
+                and not getattr(native_menu, "ready", False)
+                and not getattr(native_menu, "error", "")
+            )
+            if not native_initializing:
+                # A hide or temporary invalid context pauses, rather than wedges,
+                # the generator. Resume only after a successful visible GPU frame.
+                self._gpu_prewarm_timer.start(16)
         presented = time.perf_counter()
         runtime = getattr(self, 'render_runtime', None)
         if runtime is not None:
@@ -1390,7 +1398,16 @@ class PolarRMWindow(TextMetricsMixin, CombatTargetHudMixin, EspWireframeMixin, M
         endfield_wiki = isinstance(self.jello_clickgui, EndfieldWikiRenderer)
         if endfield_wiki:
             yield from self.jello_clickgui.prewarm_jobs(self.registry, self.devicePixelRatioF())
-            wiki_paths = tuple(self.jello_clickgui.wiki_images.values())
+            unused_wiki_keys = {
+                "CombatGrid", "MovementGrid", "RenderGrid", "StrategyGrid",
+                "SystemGrid", "VisionGrid", "line", "logo", "path_parent",
+                "ring", "topdeco", "topgrid",
+            }
+            wiki_paths = tuple(
+                path
+                for key, path in self.jello_clickgui.wiki_images.items()
+                if key not in unused_wiki_keys
+            )
             primary_wiki = tuple(path for path in wiki_paths if "waves" not in path.parts)
             wave_wiki = tuple(path for path in wiki_paths if "waves" in path.parts)
             for batch in batch_image_prewarm_sources((*primary_wiki, *wave_wiki)):
@@ -1614,8 +1631,16 @@ class PolarRMWindow(TextMetricsMixin, CombatTargetHudMixin, EspWireframeMixin, M
         # Keep the iterator intact; a successful frame resumes it after close.
         # Esc uses Qt text, not these atlases. Do not let a cold font upload
         # compete with menu input or native settings construction/animation.
+        native_menu = getattr(self, "_endfield_menu", None)
+        native_initializing = (
+            native_menu is not None
+            and getattr(native_menu, "attempted", False)
+            and not getattr(native_menu, "ready", False)
+            and not getattr(native_menu, "error", "")
+        )
         if (self.escape_menu_visible or QApplication.activeModalWidget() is not None
-                or getattr(self, "_settings_session", None) is not None):
+                or getattr(self, "_settings_session", None) is not None
+                or native_initializing):
             return
         context = self.context()
         if context is None or not context.isValid():
@@ -1666,13 +1691,16 @@ class PolarRMWindow(TextMetricsMixin, CombatTargetHudMixin, EspWireframeMixin, M
                 )
                 if snapshot is None:
                     return False
+                gl_image = getattr(snapshot, "gl_image", None)
+                upload_image = gl_image if gl_image is not None and not gl_image.isNull() else snapshot.image
+                upload_origin = TextureOrigin.BOTTOM_LEFT_FBO if upload_image is gl_image else TextureOrigin.TOP_LEFT_IMAGE
                 self.startup_gpu.update_frame(
-                    snapshot.image,
+                    upload_image,
                     self.startup_wallpaper.last_draw_rect,
                     snapshot.sequence,
                     snapshot.frame_interval,
                     self.get_setting_number(module, "Dim Overlay", 0.28),
-                    origin=TextureOrigin.TOP_LEFT_IMAGE,
+                    origin=upload_origin,
                 )
                 if not self.startup_gpu.render(functions, canvas):
                     return False
@@ -2021,8 +2049,16 @@ class PolarRMWindow(TextMetricsMixin, CombatTargetHudMixin, EspWireframeMixin, M
     def paint_gpu_frame(self) -> bool:
         """Render the scene into private FBOs, then make one native GL present."""
         jobs = self._gpu_prewarm_jobs_pending
+        native_menu = getattr(self, "_endfield_menu", None)
+        native_initializing = (
+            native_menu is not None
+            and getattr(native_menu, "attempted", False)
+            and not getattr(native_menu, "ready", False)
+            and not getattr(native_menu, "error", "")
+        )
         if (
             jobs is not None
+            and not native_initializing
             and not self._window_lifecycle.closing
             and self.gpu_compositor.available
             and self.clickgui_gpu.available
@@ -2262,13 +2298,16 @@ class PolarRMWindow(TextMetricsMixin, CombatTargetHudMixin, EspWireframeMixin, M
                             -float(self.startup_wallpaper.parallax_x),
                             -float(self.startup_wallpaper.parallax_y),
                         )
+                        gl_image = getattr(snapshot, "gl_image", None)
+                        upload_image = gl_image if gl_image is not None and not gl_image.isNull() else snapshot.image
+                        upload_origin = TextureOrigin.BOTTOM_LEFT_FBO if upload_image is gl_image else TextureOrigin.TOP_LEFT_IMAGE
                         self.startup_gpu.update_frame(
-                            snapshot.image,
+                            upload_image,
                             stable_draw_rect,
                             snapshot.sequence,
                             snapshot.frame_interval,
                             self.get_setting_number(module, "Dim Overlay", 0.28),
-                            origin=TextureOrigin.TOP_LEFT_IMAGE,
+                            origin=upload_origin,
                         )
                         raw_drawn = self.startup_gpu.render(functions, canvas, interpolate=False)
                         if raw_drawn:
@@ -3187,13 +3226,16 @@ class PolarRMWindow(TextMetricsMixin, CombatTargetHudMixin, EspWireframeMixin, M
             )
             if snapshot is None:
                 return False
+            gl_image = getattr(snapshot, "gl_image", None)
+            upload_image = gl_image if gl_image is not None and not gl_image.isNull() else snapshot.image
+            upload_origin = TextureOrigin.BOTTOM_LEFT_FBO if upload_image is gl_image else TextureOrigin.TOP_LEFT_IMAGE
             self.startup_gpu.update_frame(
-                snapshot.image,
+                upload_image,
                 self.startup_wallpaper.last_draw_rect,
                 snapshot.sequence,
                 snapshot.frame_interval,
                 self.get_setting_number(module, "Dim Overlay", 0.28),
-                origin=TextureOrigin.TOP_LEFT_IMAGE,
+                origin=upload_origin,
             )
             self.liquid_glass.update(
                 "startup",

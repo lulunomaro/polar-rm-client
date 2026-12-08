@@ -161,10 +161,11 @@ class ControllerAngleRelay:
     """
 
     def __init__(self, *, time_fn: Callable[[], float] = time.perf_counter,
-                 serial_factory=None, start_workers: bool = True) -> None:
+                 serial_factory=None, start_workers: bool = True, baudrate: int = 115200) -> None:
         self.time_fn = time_fn
         self.serial_factory = serial_factory
         self.start_workers = start_workers
+        self.baudrate = int(baudrate)
         self.config = AngleRelayConfig()
         self.decoder = AngleStreamDecoder()
         self._lock = threading.RLock()
@@ -452,7 +453,7 @@ class ControllerAngleRelay:
         if factory is None:
             import serial
             factory = serial.Serial
-        return factory(port=port, baudrate=115200, timeout=0, write_timeout=0.020)
+        return factory(port=port, baudrate=self.baudrate, timeout=0, write_timeout=0.020)
 
     def _run(self, config, epoch, stop) -> None:
         rx = tx = None

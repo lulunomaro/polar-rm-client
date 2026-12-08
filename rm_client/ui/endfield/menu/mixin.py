@@ -23,7 +23,23 @@ class EndfieldMenuMixin:
         size = (round(self.width() * dpr), round(self.height() * dpr))
         # The only native window handle belongs to this client. No global
         # hooks, desktop capture or game process/window discovery is used.
-        if self.isVisible() and not menu.attempted:
+        # Wait until initial GPU warmup finishes on the startup screen (unless
+        # Esc was pressed or gameplay already started) so DLL/D3D11 init does
+        # not stall window reveal, initialize at transient geometry, or compete
+        # with OpenGL atlas prewarm during cold open.
+        clickgui_gpu = getattr(self, "clickgui_gpu", None)
+        gpu_warmup = getattr(self, "_gpu_warmup", None)
+        gpu_available = clickgui_gpu is None or getattr(clickgui_gpu, "available", True)
+        warmup_busy = gpu_available and (
+            getattr(self, "_gpu_warm_pending", False)
+            or getattr(self, "_gpu_prewarm_jobs_pending", None) is not None
+            or (gpu_warmup is not None and not getattr(gpu_warmup, "completed", True))
+        )
+        if (
+            self.isVisible()
+            and not menu.attempted
+            and (not warmup_busy or menu.requested or not getattr(self, "home_visible", True))
+        ):
             self.frameSwapped.connect(menu.backdrop_presented)
             menu.prepare(int(self.winId()), *size)
         action = menu.tick(width=size[0], height=size[1],

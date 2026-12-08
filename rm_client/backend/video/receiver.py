@@ -12,8 +12,11 @@ from .receiver_protocol import (
 )
 
 
-def discover_receiver_port() -> str:
-    """只枚举 VID/PID 匹配的旧接收端，禁止回退为第一个可用 COM 口。"""
+def discover_receiver_port(preferred_port: str | None = None) -> str:
+    """支持显式 COM 宏覆盖；未显式指定时只枚举 VID/PID 匹配的旧接收端，禁止盲猜第一个可用 COM 口。"""
+    explicit = str(preferred_port or "").strip()
+    if explicit and explicit.lower() not in {"auto", "stub", "none"}:
+        return explicit
     from serial.tools import list_ports
     ports = [p.device for p in list_ports.comports()
              if p.vid == 0x2CA3 and p.pid == 0x001F]
@@ -24,12 +27,15 @@ def discover_receiver_port() -> str:
 
 class LegacyReceiverControl:
     """独占接收端串口的单个线程；停止期间保留所有权直到 close 真正完成。"""
-    def __init__(self, channel: int = 1) -> None:
+    def __init__(self, channel: int = 1, port: str = "Auto", baudrate: int = 961200) -> None:
         if channel not in CHANNEL_FREQUENCIES:
             raise ValueError("Legacy channel must be 1..6")
         self.channel = channel
+        self._configured_port = str(port or "Auto").strip() or "Auto"
+        self._baudrate = int(baudrate)
         self._lock = threading.RLock()
         self._stop = threading.Event()
+        self._resync_requested = threading.Event()
         self._thread: threading.Thread | None = None
         self._serial: Any = None
         self._state = "stopped"
@@ -41,17 +47,25 @@ class LegacyReceiverControl:
         self._status_frames = 0
         self._queries = 0
         self._configuration_writes = 0
+        self._resync_writes = 0
         self._frequency = 0
+        self._camp_frequency = 0
         self._last_status_at = 0.0
         self._invalid_frames = 0
         self._last_status_hex = ""
         self.angle_egress = LegacyAngleEgress()
 
+    def request_resync(self) -> None:
+        """请求发送一次官方 SET_CONFIG (0x0D) 以唤醒冷启动或掉流后的 VT12 图传输出。"""
+        self._resync_requested.set()
+
     @property
     def owned_port(self) -> str:
         """已选串口在 close 确认完成前一直保留给本线程。"""
         with self._lock:
-            return (self._port or "Auto") if not self.cleanup_complete else ""
+            if self.cleanup_complete:
+                return ""
+            return self._port or self._configured_port or "Auto"
 
     def write_angles(self, frame: bytes, permit) -> int:
         if not self.stats()["ready"] or self._stop.is_set():
@@ -73,11 +87,13 @@ class LegacyReceiverControl:
             if not self.cleanup_complete:
                 return
             self._stop = threading.Event()
+            self._resync_requested.clear()
             self._state, self._error = "opening", ""
             self._last_status_at = 0.0
             self._frequency = 0
+            self._camp_frequency = 0
             self._received_bytes = self._parsed_frames = self._status_frames = 0
-            self._queries = self._configuration_writes = self._invalid_frames = 0
+            self._queries = self._configuration_writes = self._resync_writes = self._invalid_frames = 0
             self._last_status_hex = ""
             self._thread = threading.Thread(target=self._run, name="PolarLegacyReceiver", daemon=True)
             self._thread.start()
@@ -123,9 +139,12 @@ class LegacyReceiverControl:
         port = None
         try:
             import serial
-            name = discover_receiver_port()
-            # 与官方默认一致：DTR/RTS 不主动置位，无硬件流控。
-            port = serial.Serial(port=None, baudrate=961200, timeout=0.005, write_timeout=0.020)
+            if self._configured_port.lower() == "auto":
+                name = discover_receiver_port()
+            else:
+                name = discover_receiver_port(self._configured_port)
+            # 与官方默认一致：DTR/RTS 不主动置位，无硬件流控；写超时留足 Windows USB CDC 裕量。
+            port = serial.Serial(port=None, baudrate=self._baudrate, timeout=0.005, write_timeout=0.200)
             port.dtr = False
             port.rts = False
             port.port = name
@@ -162,14 +181,20 @@ class LegacyReceiverControl:
                         self._last_status_hex = frame.packet.hex()
                         self._last_status_at = now
                         self._frequency = parameters.get(15, 0)
-                        if self._frequency == CHANNEL_FREQUENCIES[self.channel]:
+                        self._camp_frequency = parameters.get(17, self._frequency)
+                        expected_freq = CHANNEL_FREQUENCIES[self.channel]
+                        resync_due = self._resync_requested.is_set()
+                        if not resync_due and self._frequency == expected_freq and self._camp_frequency == expected_freq:
                             self._state, self._error = "ready", ""
                         elif now - last_config >= 1.0:
-                            # 只有真实参数响应证明地址和封装成立后才设置接收信道。
-                            if self._configuration_writes >= 3:
+                            # 只有真实参数响应证明地址和封装成立后才设置接收信道（含 key17 未锁定或冷启动唤醒）。
+                            if not resync_due and (self._configuration_writes - self._resync_writes) >= 3:
                                 raise RuntimeError("接收端信道设置未获回读确认，请手动重连")
                             port.write(encode_receiver_command(SET_CONFIG, channel_payload(self.channel)))
                             self._configuration_writes += 1
+                            if resync_due:
+                                self._resync_requested.clear()
+                                self._resync_writes += 1
                             last_config = now
                             self._state = "configuring"
                 if now - max(self._last_status_at, began) > 5.0:

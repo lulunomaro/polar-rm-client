@@ -193,18 +193,45 @@ class FrameAssembler:
 class AnnexBDatagramStream(FrameAssembler):
     """Unframed H.264 byte stream from the observed official 2019 VT02 path.
 
-    UDP boundaries are NOT video frames or NAL boundaries. There is no sequence
-    header to detect loss/reordering, and no Shark header to strip. The decoder's
-    incremental Annex-B parser/recovery gate owns stream synchronization.
+    UDP boundaries are NOT video frames or NAL boundaries. Real VT12 UDP:8080
+    datagrams prepend an 8-byte transport header (0x47 + 24-bit LE sequence +
+    32-bit LE timestamp) before Annex-B NAL bytes; strip that header only when
+    verified so raw unframed Annex-B byte streams continue to pass untouched.
+    The decoder's incremental Annex-B parser/recovery gate owns stream sync.
     """
 
     raw_stream = True
+    VT02_PACKET_HEADER_BYTES = 8
+    VT02_PACKET_SYNC_BYTE = 0x47
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._last_vt02_seq: int | None = None
+
+    def clear(self) -> None:
+        super().clear()
+        self._last_vt02_seq = None
 
     def push_packet(self, packet: bytes) -> bytes | None:
         if not packet or len(packet) > 65507:
             self.invalid_count += 1
             return None
-        return bytes(packet)
+        data = bytes(packet)
+        if len(data) > 11 and data[0] == self.VT02_PACKET_SYNC_BYTE:
+            seq = int.from_bytes(data[1:4], "little")
+            has_start_code = (
+                data[8:12] == b"\x00\x00\x00\x01"
+                or data[8:11] == b"\x00\x00\x01"
+            )
+            is_next_seq = (
+                self._last_vt02_seq is not None
+                and 0 < ((seq - self._last_vt02_seq) & 0xFFFFFF) <= 16
+            )
+            if has_start_code or is_next_seq:
+                self._last_vt02_seq = seq
+                return data[self.VT02_PACKET_HEADER_BYTES:]
+            self._last_vt02_seq = None
+        return data
 
 
 @dataclass
@@ -434,6 +461,13 @@ class UDPVideoReceiver:
         sock = None
         try:
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            if hasattr(sock, "setsockopt"):
+                try:
+                    # 256 KiB absorbs Windows scheduling jitter at ~11 Mbps while
+                    # bounding startup bursts so real-time H.264 never opens behind.
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 256 * 1024)
+                except OSError:
+                    pass
             # Publish before bind so stop also closes a socket still starting.
             with self._receiver_lock:
                 session.sock = sock

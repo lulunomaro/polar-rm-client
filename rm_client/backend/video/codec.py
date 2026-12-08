@@ -12,14 +12,15 @@ from ...runtime_paths import RuntimePaths
 def resolve_ffmpeg_executable() -> str | None:
     """Resolve bundled/system/wheel ffmpeg without downloading at runtime."""
     paths = RuntimePaths.discover()
-    candidates = [
-        str(paths.ffmpeg_path),
-        os.environ.get("POLAR_FFMPEG", "") if paths.source_mode else "",
-        (shutil.which("ffmpeg") or "") if paths.source_mode else "",
-    ]
-    for candidate in candidates:
-        if candidate and Path(candidate).is_file():
-            return str(Path(candidate))
+    if paths.ffmpeg_path.is_file():
+        return str(paths.ffmpeg_path)
+    if paths.source_mode:
+        env_candidate = os.environ.get("POLAR_FFMPEG", "")
+        if env_candidate and Path(env_candidate).is_file():
+            return str(Path(env_candidate))
+        which_candidate = shutil.which("ffmpeg") or ""
+        if which_candidate and Path(which_candidate).is_file():
+            return str(Path(which_candidate))
     return None
 
 

@@ -45,7 +45,10 @@ class ContinuousMjpegDecoder:
     INPUT_QUEUE_CHUNKS = 256
     LEGACY_INPUT_QUEUE_CHUNKS = 128
     LEGACY_MAX_QUEUE_AGE_S = 0.050
-    LEGACY_STARTUP_GRACE_S = 0.250
+    # PyAV 原生解码为进程内低开销路径（720p60 单帧 ~1.6ms），UI/OpenGL 偶发 60~250ms
+    # 渲染抖动后可在十几毫秒内追平队列，因此原生路径允许更大抖动窗口而不误杀会话。
+    LEGACY_NATIVE_MAX_QUEUE_AGE_S = 0.800
+    LEGACY_STARTUP_GRACE_S = 0.750
     STDERR_LIMIT = 32 * 1024
     FIRST_FRAME_TIMEOUT_S = 3.0
     STALE_TIMEOUT_S = 2.0
@@ -174,7 +177,7 @@ class ContinuousMjpegDecoder:
                           if self.allow_h264_non_idr else []),
                         "-f", demuxer, "-i", "pipe:0",
                         "-flush_packets", "1",
-                        "-c:v", "mjpeg", "-q:v", str(self.quality),
+                        "-c:v", "mjpeg", "-q:v", str(max(self.quality, 5) if self.allow_h264_non_idr else self.quality),
                         *(["-threads", "1", "-vsync", "0"] if self.allow_h264_non_idr else []),
                         "-f", "image2pipe", "pipe:1",
                     ],
@@ -269,7 +272,8 @@ class ContinuousMjpegDecoder:
         try:
             import av
             context = av.CodecContext.create("h264", "r")
-            context.thread_count = 1
+            # SLICE 线程模式无帧间缓存延迟，同时显著加快 720p60 解码与抖动后追帧速度。
+            context.thread_count = min(4, max(1, (os.cpu_count() or 2) // 2))
             context.thread_type = "SLICE"
             context.options = {"flags": "low_delay", "flags2": "+showall"}
             context.open()
@@ -285,12 +289,17 @@ class ContinuousMjpegDecoder:
         if not isinstance(item, _TimedDecoderInput):
             return item
         now = time.perf_counter()
+        limit_s = (self.LEGACY_NATIVE_MAX_QUEUE_AGE_S
+                   if session.codec_context is not None else self.LEGACY_MAX_QUEUE_AGE_S)
         if (now - self.started_at > self.LEGACY_STARTUP_GRACE_S
-                and now - item.queued_at > self.LEGACY_MAX_QUEUE_AGE_S):
+                and now - item.queued_at > limit_s):
             with self._lock:
                 if self._session_current_locked(session):
                     self.input_chunks_dropped += 1 + session.input_queue.qsize()
-            self._session_failed(session, "decoder input exceeded 50 ms; waiting for recovery")
+            self._session_failed(
+                session,
+                f"decoder input exceeded {int(round(limit_s * 1000))} ms; waiting for recovery",
+            )
             return None
         return item.payload
 
@@ -299,6 +308,7 @@ class ContinuousMjpegDecoder:
         context = session.codec_context
         try:
             import av
+            last_published_at = 0.0
             while not session.stopped.is_set():
                 try:
                     item = session.input_queue.get(timeout=.05)
@@ -318,11 +328,21 @@ class ContinuousMjpegDecoder:
                     for packet in context.parse(payload):
                         if session.stopped.is_set():
                             return
-                        for frame in context.decode(packet):
-                            if session.stopped.is_set():
-                                return
-                            if frame.width > 0 and frame.height > 0:
-                                self._publish_bgr(frame.to_ndarray(format="bgr24"), session)
+                        frames = context.decode(packet)
+                        if not frames:
+                            continue
+                        # 队列尚有积压时仍须完整解码 H.264 参考帧，但跳过中间帧的 BGR 转换，
+                        # 仅在追平或距上次发布超过 50ms 时转 BGR 发布，兼顾低延迟与流畅度。
+                        backlog = not session.input_queue.empty()
+                        now = time.perf_counter()
+                        if backlog and last_published_at > 0.0 and now - last_published_at < 0.050:
+                            continue
+                        frame = frames[-1]
+                        if session.stopped.is_set():
+                            return
+                        if frame.width > 0 and frame.height > 0:
+                            self._publish_bgr(frame.to_ndarray(format="bgr24"), session)
+                            last_published_at = now
                 except av.error.InvalidDataError as exc:
                     # 与参考解码器一致，坏片段不终止接收；由后续参数集/刷新帧恢复。
                     with self._lock:

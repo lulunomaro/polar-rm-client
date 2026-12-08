@@ -318,6 +318,212 @@ class EndfieldPerfRegressionTests(unittest.TestCase):
                 patch.object(Path, "exists", side_effect=AssertionError("exists must not run on active fast path")):
             self.assertTrue(player.load(resolved))
 
+    def test_video_wallpaper_to_qimage_pair_matches_mirrored_rgba8888(self):
+        import numpy as np
+
+        class FakeCv2:
+            COLOR_BGR2RGBA = 2
+
+            @staticmethod
+            def cvtColor(frame, code):
+                assert code == 2
+                out = np.empty((frame.shape[0], frame.shape[1], 4), dtype=np.uint8)
+                out[:, :, 0] = frame[:, :, 2]
+                out[:, :, 1] = frame[:, :, 1]
+                out[:, :, 2] = frame[:, :, 0]
+                out[:, :, 3] = 255
+                return out
+
+            @staticmethod
+            def flip(frame, flip_code):
+                assert flip_code == 0
+                return np.ascontiguousarray(frame[::-1, :, :])
+
+        bgr = np.array(
+            [
+                [[10, 20, 30], [40, 50, 60]],
+                [[70, 80, 90], [100, 110, 120]],
+            ],
+            dtype=np.uint8,
+        )
+        top_left, bottom_left = VideoWallpaperPlayer._to_qimage_pair(bgr, FakeCv2())
+        self.assertEqual(top_left.format(), QImage.Format.Format_RGBA8888)
+        self.assertEqual(bottom_left.format(), QImage.Format.Format_RGBA8888)
+        self.assertEqual(bottom_left.size(), top_left.size())
+        height = top_left.height()
+        for y in range(height):
+            for x in range(top_left.width()):
+                self.assertEqual(bottom_left.pixelColor(x, y), top_left.pixelColor(x, height - 1 - y))
+
+        player = VideoWallpaperPlayer()
+        player._publish(
+            player._generation,
+            Path("sample.mp4"),
+            top_left,
+            top_left,
+            top_left,
+            30.0,
+            gl_image=bottom_left,
+        )
+        snap = player.snapshot()
+        self.assertIsNotNone(snap.gl_image)
+        self.assertEqual(snap.gl_image.size(), bottom_left.size())
+
+    def test_gpu_prewarm_slice_pauses_while_native_endfield_menu_initializes(self):
+        from rm_client.ui.polar_app import PolarRMWindow
+
+        ran = []
+        queue = GpuWarmupQueue(iter([("text", (("font",), ("A",), 1.0), {})]))
+        stub = SimpleNamespace(
+            _window_lifecycle=SimpleNamespace(closing=False),
+            _gpu_prewarm_jobs_pending=queue.pending,
+            _gpu_warmup=queue,
+            gpu_compositor=SimpleNamespace(available=True),
+            clickgui_gpu=SimpleNamespace(prewarm=lambda *a, **k: ran.append(a)),
+            isVisible=lambda: True,
+            escape_menu_visible=False,
+            _settings_session=None,
+            _endfield_menu=SimpleNamespace(attempted=True, ready=False, error=""),
+            context=lambda: SimpleNamespace(isValid=lambda: True),
+            makeCurrent=lambda: None,
+            doneCurrent=lambda: None,
+            backend=SimpleNamespace(field_log=SimpleNamespace(emit=lambda *a, **k: None)),
+            _gpu_prewarm_timer=SimpleNamespace(start=lambda _ms: None),
+        )
+        PolarRMWindow._run_gpu_prewarm_slice(stub)
+        self.assertEqual(ran, [])
+        stub._endfield_menu.ready = True
+        PolarRMWindow._run_gpu_prewarm_slice(stub)
+        self.assertEqual(len(ran), 1)
+
+    def test_endfield_menu_defers_prepare_during_startup_gpu_warmup(self):
+        from rm_client.ui.endfield.menu.mixin import EndfieldMenuMixin
+
+        class FakeSignal:
+            def __init__(self):
+                self.connected = []
+
+            def connect(self, slot):
+                self.connected.append(slot)
+
+        class FakeMenu:
+            def __init__(self):
+                self.attempted = False
+                self.requested = False
+                self.phase = 0
+                self.error = ""
+                self.prepare_calls = []
+
+            def backdrop_presented(self):
+                pass
+
+            def prepare(self, hwnd, width, height):
+                self.attempted = True
+                self.prepare_calls.append((hwnd, width, height))
+
+            def tick(self, **_kwargs):
+                return 0
+
+        class FakeHost(EndfieldMenuMixin):
+            def __init__(self):
+                self._endfield_menu = FakeMenu()
+                self.frameSwapped = FakeSignal()
+                self.registry = build_default_registry()
+                self.match_mode_manager = SimpleNamespace(current=SimpleNamespace(key="RMUL3v3"))
+                self.escape_menu_visible = False
+                self.home_visible = True
+                self._gpu_warm_pending = True
+                self._gpu_prewarm_jobs_pending = None
+                self._gpu_warmup = GpuWarmupQueue()
+                self.clickgui_gpu = SimpleNamespace(available=True)
+
+            def isVisible(self):
+                return True
+
+            def devicePixelRatioF(self):
+                return 1.0
+
+            def width(self):
+                return 1920
+
+            def height(self):
+                return 1080
+
+            def winId(self):
+                return 42
+
+        host = FakeHost()
+        # Still waiting for first GPU paint
+        host.advance_endfield_menu()
+        self.assertEqual(host._endfield_menu.prepare_calls, [])
+        # First paint finished, singleShot(0) not yet run (completed=False)
+        host._gpu_warm_pending = False
+        host.advance_endfield_menu()
+        self.assertEqual(host._endfield_menu.prepare_calls, [])
+        # Prewarm completed -> prepare fires at final resolution
+        host._gpu_warmup.completed = True
+        host.advance_endfield_menu()
+        self.assertEqual(host._endfield_menu.prepare_calls, [(42, 1920, 1080)])
+
+        # Pressing Esc or leaving startup bypasses warmup deferral immediately
+        host2 = FakeHost()
+        host2._endfield_menu.requested = True
+        host2.advance_endfield_menu()
+        self.assertEqual(host2._endfield_menu.prepare_calls, [(42, 1920, 1080)])
+
+        host3 = FakeHost()
+        host3.home_visible = False
+        host3.advance_endfield_menu()
+        self.assertEqual(host3._endfield_menu.prepare_calls, [(42, 1920, 1080)])
+
+    def test_resolve_ffmpeg_executable_skips_path_scan_when_bundled_exists(self):
+        from rm_client.backend.video.codec import resolve_ffmpeg_executable
+
+        with tempfile.TemporaryDirectory() as directory:
+            fake_ffmpeg = Path(directory) / "ffmpeg.exe"
+            fake_ffmpeg.write_bytes(b"stub")
+            fake_paths = SimpleNamespace(ffmpeg_path=fake_ffmpeg, source_mode=True)
+            with patch("rm_client.backend.video.codec.RuntimePaths.discover", return_value=fake_paths), \
+                    patch("rm_client.backend.video.codec.shutil.which", side_effect=AssertionError("which must not run")):
+                self.assertEqual(resolve_ffmpeg_executable(), str(fake_ffmpeg))
+
+    def test_endfield_gpu_prewarm_jobs_skip_unused_wiki_sprites(self):
+        from rm_client.runtime_paths import RuntimePaths
+        from rm_client.ui.economy_workspace import EconomyWorkspaceLayer
+        from rm_client.ui.polar_app import PolarRMWindow
+
+        renderer = EndfieldWikiRenderer(ROOT / "rm_client/ui/endfield/wiki/assets", ROOT / "assets/jello")
+        self.assertIn("ring", renderer.wiki_images)
+        sample_font = QFont("Microsoft YaHei UI", 12)
+        stub = SimpleNamespace(
+            clickgui_gpu=SimpleNamespace(available=True),
+            jello_clickgui=renderer,
+            paths=RuntimePaths.discover(),
+            registry=build_default_registry(),
+            devicePixelRatioF=lambda: 1.0,
+            font=lambda _name, size, *_rest: QFont("Microsoft YaHei UI", max(6, round(size))),
+            _jello_gpu_fonts=lambda: {15.0: sample_font, 13.5: sample_font, 10.5: sample_font},
+            width=lambda: 1920,
+            height=lambda: 1080,
+            kill_fx=SimpleNamespace(cs2=SimpleNamespace(assets=SimpleNamespace(paths={}))),
+            minecraft_hud=SimpleNamespace(asset_root=ROOT / "assets" / "minecraft"),
+            _client_asset_path=lambda *parts: ROOT.joinpath(*parts),
+            match_mode_manager=SimpleNamespace(current=SimpleNamespace(title="RMUL 3v3")),
+            state=SimpleNamespace(match_mode="RMUL3v3", robot_profile="infantry", rules_season="2026"),
+            economy_offers=lambda: (),
+            economy_ui_scale=lambda _w, _h: 1.0,
+            economy_workspace_layer=EconomyWorkspaceLayer(),
+            startup_wallpaper=SimpleNamespace(list_user_wallpapers=lambda: ()),
+            ui_theme="endfield",
+        )
+        image_paths = set()
+        for kind, args, _kwargs in PolarRMWindow._gpu_prewarm_jobs(stub):
+            if kind == "image":
+                for path in args[0]:
+                    image_paths.add(Path(path).name)
+        self.assertNotIn("ring.png", image_paths)
+        self.assertIn("scene_DecoDot1.png", image_paths)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

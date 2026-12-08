@@ -21,6 +21,11 @@ from PySide6.QtWidgets import QFileDialog
 from ...jello_locale import chinese_enabled, ui_text
 
 # 相对导入层级：rm_client/ui/polar/mixins/ → .... = rm_client、... = rm_client.ui
+from ....com_port_config import (
+    apply_com_port_overrides_to_config_data,
+    apply_com_port_overrides_to_registry,
+    load_com_port_config,
+)
 from ....config_store import ProfileSaveError, apply_registry_config, export_client_config, validate_client_config
 from ....wallpaper_profiles import DEFAULT_WALLPAPER_PROFILE
 from ....configuration.wheel import restore_wheel_profile
@@ -470,8 +475,24 @@ class PersistenceMixin:
                 return
         if not self.setting_bool(module, "Load On Start", True):
             return
+        com_cfg = load_com_port_config()
+        backend = getattr(self, "backend", None)
+        if com_cfg.override_enabled and backend is not None:
+            udp = getattr(backend, "udp", None)
+            if udp is not None and hasattr(udp, "configure_legacy_receiver"):
+                udp.configure_legacy_receiver(
+                    com_cfg.legacy_video_channel,
+                    port=com_cfg.legacy_video_port,
+                    baudrate=com_cfg.legacy_video_baudrate,
+                )
+            angles = getattr(backend, "controller_angles", None)
+            if angles is not None and hasattr(angles, "baudrate"):
+                angles.baudrate = com_cfg.angle_baudrate
         if data:
-            self.apply_config_data(data, announce=False)
+            merged = apply_com_port_overrides_to_config_data(data, com_cfg)
+            self.apply_config_data(merged, announce=False)
+        elif com_cfg.override_enabled:
+            apply_com_port_overrides_to_registry(self.registry, com_cfg)
 
     @property
     def configuration_change_pending(self) -> bool:

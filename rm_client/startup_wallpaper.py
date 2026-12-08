@@ -54,6 +54,7 @@ class VideoFrameSnapshot:
     source_fps: float
     published_at: float
     frame_interval: float
+    gl_image: QImage | None = None
 
 
 class PkgVirtualFileSystem:
@@ -111,6 +112,7 @@ class VideoWallpaperPlayer:
         self.path: Path | None = None
         self._published_path: Path | None = None
         self._image = QImage()
+        self._gl_image = QImage()
         self._soft_glass = QImage()
         self._glass = QImage()
         self._sequence = 0
@@ -296,6 +298,7 @@ class VideoWallpaperPlayer:
             with self._lock:
                 self._published_path = None
                 self._image = QImage()
+                self._gl_image = QImage()
                 self._soft_glass = QImage()
                 self._glass = QImage()
         return generation
@@ -314,6 +317,7 @@ class VideoWallpaperPlayer:
                 self._source_fps,
                 self._published_at,
                 self._frame_interval,
+                self._gl_image if not self._gl_image.isNull() else None,
             )
 
     def _decode_loop(self, path: Path, generation: int, stop_event: threading.Event) -> None:
@@ -335,8 +339,8 @@ class VideoWallpaperPlayer:
                 if frame is None:
                     self._set_error(generation, "无法读取图片壁纸")
                     return
-                main, soft_glass, glass, _ = self._prepare_frames(frame, cv2, None)
-                self._publish(generation, path, main, soft_glass, glass, 1.0)
+                main, gl_main, soft_glass, glass, _ = self._prepare_frames(frame, cv2, None)
+                self._publish(generation, path, main, soft_glass, glass, 1.0, gl_image=gl_main)
                 while not stop_event.wait(0.10):
                     pass
                 return
@@ -365,8 +369,8 @@ class VideoWallpaperPlayer:
                 if not ok:
                     self._set_error(generation, "视频循环读取失败")
                     break
-                main, soft_glass, glass, smoothed_lens = self._prepare_frames(frame, cv2, smoothed_lens)
-                self._publish(generation, path, main, soft_glass, glass, fps)
+                main, gl_main, soft_glass, glass, smoothed_lens = self._prepare_frames(frame, cv2, smoothed_lens)
+                self._publish(generation, path, main, soft_glass, glass, fps, gl_image=gl_main)
 
                 deadline += interval
                 wait_for = deadline - time.perf_counter()
@@ -416,7 +420,8 @@ class VideoWallpaperPlayer:
         if previous_lens is not None and previous_lens.shape == lens_bgr.shape:
             # 源帧边界做低通平滑，避免玻璃纹理在 25/30 FPS 视频下跳闪。
             lens_bgr = cv2.addWeighted(lens_bgr, 0.36, previous_lens, 0.64, 0)
-        return self._to_qimage(frame, cv2), self._to_qimage(soft_bgr, cv2), self._to_qimage(lens_bgr, cv2), lens_bgr
+        main_image, gl_image = self._to_qimage_pair(frame, cv2)
+        return main_image, gl_image, self._to_qimage(soft_bgr, cv2), self._to_qimage(lens_bgr, cv2), lens_bgr
 
     @staticmethod
     def _to_qimage(frame: Any, cv2: Any) -> QImage:
@@ -427,12 +432,36 @@ class VideoWallpaperPlayer:
         height, width, channels = rgba.shape
         return QImage(rgba.data, width, height, channels * width, QImage.Format.Format_RGBA8888).copy()
 
-    def _publish(self, generation: int, path: Path, image: QImage, soft_glass: QImage, glass: QImage, fps: float) -> None:
+    @staticmethod
+    def _to_qimage_pair(frame: Any, cv2: Any) -> tuple[QImage, QImage]:
+        # Produce both top-left RGBA8888 (for QPainter/glass) and bottom-left
+        # RGBA8888 (via OpenCV SIMD vertical flip) off the main UI thread so
+        # startup_gl.update_frame avoids QImage.mirrored(False, True) per frame.
+        rgba = cv2.cvtColor(frame, cv2.COLOR_BGR2RGBA)
+        height, width, channels = rgba.shape
+        stride = channels * width
+        top_left = QImage(rgba.data, width, height, stride, QImage.Format.Format_RGBA8888).copy()
+        flipped = cv2.flip(rgba, 0)
+        bottom_left = QImage(flipped.data, width, height, stride, QImage.Format.Format_RGBA8888).copy()
+        return top_left, bottom_left
+
+    def _publish(
+        self,
+        generation: int,
+        path: Path,
+        image: QImage,
+        soft_glass: QImage,
+        glass: QImage,
+        fps: float,
+        *,
+        gl_image: QImage | None = None,
+    ) -> None:
         with self._lock:
             if generation != self._generation:
                 return
             self._published_path = path
             self._image = image
+            self._gl_image = gl_image if gl_image is not None else QImage()
             self._soft_glass = soft_glass
             self._glass = glass
             self._sequence += 1
