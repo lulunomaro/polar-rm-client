@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import logging
 
-from PySide6.QtCore import Qt, QEvent, QObject, QEventLoop
+from PySide6.QtCore import Qt, QCoreApplication, QEvent, QObject, QEventLoop
 from PySide6.QtGui import QFont, QKeySequence, QShortcut, QResizeEvent, QIcon, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFormLayout, QGroupBox,
@@ -123,11 +123,21 @@ class RegistrySettingsPage(JelloScrollArea):
         self._draft = PreferenceDraft()
         self.search_rows, self.groups = [], []
         self.setWidgetResizable(True)
-        self.content = QWidget(); self.setWidget(self.content)
-        root = QVBoxLayout(self.content); root.setSpacing(22)
-        root.setContentsMargins(0,0,8,0)
+        self.content = QWidget()
+        self.setWidget(self.content)
+        root = QVBoxLayout(self.content)
+        root.setSpacing(0)
+        root.setContentsMargins(0, 0, 8, 0)
         self.loading = QLabel("正在准备设置…")
+        self.loading.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
         root.addWidget(self.loading)
+        self._body = QWidget(self.content)
+        self._body.setVisible(not deferred)
+        body_layout = QVBoxLayout(self._body)
+        body_layout.setSpacing(22)
+        body_layout.setContentsMargins(0, 0, 0, 0)
+        root.addWidget(self._body)
+        root.addStretch()
         self.content.setEnabled(False)
         self.builder = SettingsBuildQueue(self, self._build_rows())
         self.builder.finished.connect(self._finish_build)
@@ -140,16 +150,30 @@ class RegistrySettingsPage(JelloScrollArea):
     def _finish_build(self):
         if self.builder.error:
             self.loading.setText("设置加载失败：" + self.builder.error)
-        else:
+            self.filter(getattr(self, "_query", ""))
+            return
+        self.setUpdatesEnabled(False)
+        try:
             self.loading.hide()
             self.content.setEnabled(True)
             self._draft.accept(self._draft_values())
             self.refresh_clean_draft()
-        self.filter(getattr(self, "_query", ""))
+            window = self.window()
+            if hasattr(window, "apply_layout_scale"):
+                window.apply_layout_scale()
+            self._body.show()
+            for _ in range(3):
+                for widget in (self, self.viewport(), self.content, self._body, *(group for group, _ in self.groups)):
+                    layout = widget.layout()
+                    if layout is not None:
+                        layout.activate()
+                QCoreApplication.sendPostedEvents(None, QEvent.Type.LayoutRequest)
+        finally:
+            self.setUpdatesEnabled(True)
 
     def _build_rows(self):
         host, page = self.host, self.page
-        root = self.content.layout()
+        root = self._body.layout()
         if page == "音频":
             from ..audio_preferences import current_audio
             from PySide6.QtMultimedia import QMediaDevices

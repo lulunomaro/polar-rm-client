@@ -410,6 +410,11 @@ def _create_editor(host, *, embedded=False):
             notice = QLabel('静态近似 / STATIC PREVIEW — RM没有CS散布、后坐力、武器与开镜遥测；这些字段完整保留但不模拟。')
             notice.setWordWrap(True)
             page.addWidget(notice)
+            self.actions = QGridLayout()
+            self.actions.setSpacing(8)
+            self.actions.setContentsMargins(0, 2, 0, 4)
+            self.action_buttons = []
+            page.addLayout(self.actions)
             self.body = QBoxLayout(QBoxLayout.Direction.LeftToRight)
             page.addLayout(self.body, 1)
             self.parameter_scroll = QScrollArea()
@@ -536,9 +541,6 @@ def _create_editor(host, *, embedded=False):
             self.status.setWordWrap(True)
             self.status.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
             right.addWidget(self.status)
-            self.actions = QGridLayout()
-            self.action_buttons = []
-            page.addLayout(self.actions)
             buttons = [('导入文本', self.import_text), ('导入文件', self.import_file), ('复制分享码', self.copy_code),
                        ('导出JSON / CFG / TXT', self.save_file), ('应用', self.apply)]
             if not embedded:

@@ -102,6 +102,7 @@ class EndfieldSettingsDialog(QDialog):
         self._started = 0.0
         self._page_started = 0.0
         self._page_effect = None
+        self._page_effect_owner = None
         self.capture_count = 0
         self._enter_pending = False
         self._keys = []
@@ -258,13 +259,16 @@ class EndfieldSettingsDialog(QDialog):
         page = self.tabs.widget(index)
         scale = min(self.width()/1920,self.height()/1080)
         self._scale_scope(page,scale,settings_stylesheet(scale))
-        if self._page_effect is not None:
+        if self._page_effect_owner is not None and self._page_effect_owner is not page:
+            self._page_effect_owner.setGraphicsEffect(None)
+        elif self._page_effect is not None:
             self._page_effect.setOpacity(1)
         effect = page.graphicsEffect()
         if not isinstance(effect, QGraphicsOpacityEffect):
             effect = QGraphicsOpacityEffect(page)
             page.setGraphicsEffect(effect)
         self._page_effect = effect
+        self._page_effect_owner = page
         self._page_started = time.perf_counter()
         effect.setOpacity(0)
         self._timer.start()
@@ -292,7 +296,10 @@ class EndfieldSettingsDialog(QDialog):
             self._page_effect.setOpacity(max(0, min(1, alpha)))
             if at >= motion().durations["gamesetting_change"]:
                 self._page_effect.setOpacity(1)
+                if self._page_effect_owner is not None:
+                    self._page_effect_owner.setGraphicsEffect(None)
                 self._page_effect = None
+                self._page_effect_owner = None
         if self._surface is None and self._page_effect is None:
             self._timer.stop()
 

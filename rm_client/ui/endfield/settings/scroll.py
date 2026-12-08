@@ -67,6 +67,7 @@ class EndfieldScrollArea(QScrollArea):
         if self.motion.mode == "idle":
             self.motion.position = float(self.verticalScrollBar().value())
             self.motion.stop(clamp=True)
+        self._mask.refresh()
 
     def _start(self):
         if not self._timer.isActive():

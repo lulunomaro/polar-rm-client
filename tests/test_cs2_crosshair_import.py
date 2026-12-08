@@ -350,12 +350,26 @@ class EditorAndPaintTests(unittest.TestCase):
                                     for preview in widget.previews))
                 if width < 900:
                     self.assertGreater(widget.page_scroll.verticalScrollBar().maximum(), 0)
+                viewport = widget.page_scroll.viewport()
+                body_top = widget.body.geometry().top()
+                for button in widget.action_buttons:
+                    content_rect = QRect(button.mapTo(widget.content, QPoint(0, 0)), button.size())
+                    self.assertLessEqual(content_rect.bottom(), body_top, (button.text(), content_rect, body_top))
+                    if width >= 900:
+                        rect = QRect(button.mapTo(viewport, QPoint(0, 0)), button.size())
+                        self.assertTrue(viewport.rect().contains(rect), (button.text(), rect, viewport.rect()))
+                    else:
+                        widget.page_scroll.ensureWidgetVisible(button, 0, 0)
+                        page_motion = getattr(widget.page_scroll, 'motion', None)
+                        if page_motion is not None:
+                            QTest.qWait(round(page_motion._duration * 1000) + 100)
+                        self.settle()
+                        rect = QRect(button.mapTo(viewport, QPoint(0, 0)), button.size())
+                        self.assertTrue(viewport.rect().contains(rect), (button.text(), rect, viewport.rect()))
                 widget.page_scroll.verticalScrollBar().setValue(widget.page_scroll.verticalScrollBar().maximum())
                 self.settle()
-                viewport = widget.page_scroll.viewport()
-                for button in widget.action_buttons:
-                    rect = QRect(button.mapTo(viewport, QPoint(0, 0)), button.size())
-                    self.assertTrue(viewport.rect().contains(rect), (button.text(), rect, viewport.rect()))
+                status_rect = QRect(widget.status.mapTo(viewport, QPoint(0, 0)), widget.status.size())
+                self.assertTrue(viewport.rect().contains(status_rect), (status_rect, viewport.rect()))
                 widget.parameter_scroll.ensureWidgetVisible(widget.controls['Scope Dot Uses Color'])
                 # Endfield intentionally animates ensureWidgetVisible. Pumping
                 # events without advancing time observes its initial position.

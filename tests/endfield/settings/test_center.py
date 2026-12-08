@@ -168,6 +168,40 @@ class EndfieldSettingsTests(unittest.TestCase):
             editor.hide()
             editor.deleteLater()
 
+    def test_hud_tab_stages_build_without_jitter_and_retires_page_effect(self):
+        from test_cs2_settings_center import partial_page
+        self.host.resize(1920, 1080)
+        self.dialog.resize(1920, 1080)
+        page = partial_page(self.dialog, "界面 / HUD")
+        self.assertTrue(page._body.isHidden())
+        self.assertFalse(page.loading.isHidden())
+        self.assertEqual(page.verticalScrollBar().maximum(), 0)
+        ready_page(self.dialog, "界面 / HUD")
+        self.assertFalse(page._body.isHidden())
+        self.assertTrue(page.loading.isHidden())
+        self.assertGreater(page.verticalScrollBar().maximum(), 0)
+        self.assertEqual(page.groups[0][0].y(), 0)
+        QTest.qWait(260)
+        self.assertIsNone(page.graphicsEffect())
+
+    def test_crosshair_action_buttons_are_above_body_and_visible_at_top(self):
+        self.host.resize(1920, 1080)
+        self.dialog.resize(1920, 1080)
+        page = ready_page(self.dialog, "准星")
+        editor = page.editor
+        self.assertIsNotNone(editor)
+        APP.processEvents()
+        self.assertEqual(editor.page_scroll.verticalScrollBar().value(), 0)
+        viewport = editor.page_scroll.viewport()
+        body_top = editor.body.geometry().top()
+        labels = [btn.text() for btn in editor.action_buttons]
+        self.assertEqual(labels, ["导入文本", "导入文件", "复制分享码", "导出JSON / CFG / TXT", "应用"])
+        for btn in editor.action_buttons:
+            content_rect = QRect(btn.mapTo(editor.content, QPoint()), btn.size())
+            self.assertLessEqual(content_rect.bottom(), body_top)
+            view_rect = QRect(btn.mapTo(viewport, QPoint()), btn.size())
+            self.assertTrue(viewport.rect().contains(view_rect), (btn.text(), view_rect, viewport.rect()))
+
     def test_packed_assets_validate_without_game_or_extraction_dependencies(self):
         self.assertGreaterEqual(validate(ASSETS),18)
         import json
