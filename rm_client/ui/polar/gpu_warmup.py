@@ -8,9 +8,46 @@ elapsed work. No timer, thread or upload starts during construction.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import os
 from typing import Any, Callable, Iterator, Protocol
 
 WarmupJob = tuple[str, tuple[Any, ...], dict[str, Any]]
+
+
+def batch_image_prewarm_sources(
+    sources,
+    *,
+    max_count: int = 6,
+    max_bytes: int = 96 * 1024,
+) -> Iterator[tuple[Any, ...]]:
+    """Group small UI sprites into bounded upload batches while isolating large textures."""
+    batch: list[Any] = []
+    batch_bytes = 0
+    seen: set[str] = set()
+    for source in sources:
+        key = os.fspath(source)
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            size = os.path.getsize(key)
+        except OSError:
+            size = 0
+        if size > max_bytes:
+            if batch:
+                yield tuple(batch)
+                batch = []
+                batch_bytes = 0
+            yield (source,)
+            continue
+        if batch and (len(batch) >= max_count or batch_bytes + size > max_bytes):
+            yield tuple(batch)
+            batch = []
+            batch_bytes = 0
+        batch.append(source)
+        batch_bytes += size
+    if batch:
+        yield tuple(batch)
 
 
 class WarmupUploads(Protocol):
@@ -75,6 +112,15 @@ class GpuWarmupQueue:
                         continue
                     uploads.prewarm(*args, **kwargs)
                 elif kind == "image":
+                    prepare_images = (
+                        getattr(uploads, "prewarm_image_steps", None)
+                        if getattr(uploads, "prewarm_steps", True) is not None
+                        else None
+                    )
+                    if callable(prepare_images):
+                        self._steps = iter(prepare_images(*args))
+                        self._steps_owner = jobs
+                        continue
                     uploads.prewarm_images(*args)
                 break
         except StopIteration:

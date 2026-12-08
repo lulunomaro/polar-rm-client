@@ -51,6 +51,8 @@ class EndfieldWikiRenderer(JelloClickGuiRenderer):
         self.wiki_family = families[0] if families else "Microsoft YaHei UI"
         super().__init__(legacy_assets)
         self._wiki_fonts = {}
+        self._wiki_metrics = {}
+        self._wiki_elide_cache = {}
         self.clock = time.perf_counter
         self.background = WikiBackground()
 
@@ -67,6 +69,14 @@ class EndfieldWikiRenderer(JelloClickGuiRenderer):
             font.setWeight(QFont.Weight.DemiBold if bold else QFont.Weight.Normal)
             self._wiki_fonts[key] = font
         return self._wiki_fonts[key]
+
+    def _wiki_metric(self, size: float, bold: bool = False) -> QFontMetricsF:
+        key = (round(size, 2), bold)
+        metrics = self._wiki_metrics.get(key)
+        if metrics is None:
+            metrics = QFontMetricsF(self._wiki_font(size, bold))
+            self._wiki_metrics[key] = metrics
+        return metrics
 
     @staticmethod
     def _color(value, alpha=1.0):
@@ -199,7 +209,7 @@ class EndfieldWikiRenderer(JelloClickGuiRenderer):
         if int(align) & int(Qt.TextFlag.TextWordWrap):
             font = self._wiki_font(size, bold)
             lines = self.wrapped_description(font, str(text), w)
-            line_h = QFontMetricsF(font).height()
+            line_h = self._wiki_metric(size, bold).height()
             for index, line in enumerate(lines):
                 self.commands.text(self._r(x, y + index * line_h, w, line_h), line, font,
                                    self._color(color, self.opacity * alpha),
@@ -211,22 +221,86 @@ class EndfieldWikiRenderer(JelloClickGuiRenderer):
                            render_scale=self.s)
 
     def prewarm_jobs(self, registry, dpr):
-        """在启动页空闲时分帧准备终端字库；绘制路径只消费现成资源。"""
-        labels = {"0123456789 .-+/[]()%:›‹ONOFF", "POLAR TERMINAL", "POLAR 终端",
-                  "搜索终端搜索结果终端设置返回查看模块详情快捷键已启用已关闭",
-                  "Search MODULE DETAILS KEY BIND ENABLED DISABLED TERMINAL SETTINGS RESULTS",
-                  "未找到匹配模块尝试中文名称模块或设置关键词点击修改绑定拖动开关可放入九格功能栏"}
-        for category in CATEGORIES:
-            labels.update((category_label(category, True), category_label(category, False)))
+        """在启动页空闲时按字号精确分帧准备终端字库；避免为小字集全量栅格化。"""
+        ascii_chars = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz .-+/[]()_%:·…›‹×"
+        category_labels = {
+            label
+            for category in CATEGORIES
+            for label in (category_label(category, True), category_label(category, False))
+        }
+        module_ids = set()
+        module_names = set()
+        module_descriptions = set()
+        keybinds = set()
+        setting_names = set()
+        setting_descriptions = set()
+        option_labels = {
+            "Run", "Show all", "Hide",
+            action_label("Run", True), action_label("Show all", True), action_label("Hide", True),
+        }
+        text_values = set()
+        number_values = set()
         for module in registry.modules:
-            labels.update((module.name, module.description, module_label(module.name, True),
-                           description_label(module.description, True)))
+            module_ids.add(module.name)
+            module_names.update((module.name, module_label(module.name, True)))
+            module_descriptions.update((module.description, description_label(module.description, True)))
+            keybinds.add(str(module.keybind))
             for setting in module.settings:
-                labels.update((setting.name, setting.description or "", setting_label(setting.name, True),
-                               str(setting.value)))
-                labels.update(option_label(str(option), True) for option in setting.options)
-        for size in (9, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 26, 30, 38, 40):
-            for bold in (False, True) if size in (16, 18, 22, 23, 24, 38, 40) else (False,):
+                setting_names.update((setting.name, setting_label(setting.name, True)))
+                if setting.description:
+                    setting_descriptions.update((setting.description, description_label(setting.description, True)))
+                if setting.kind == "mode":
+                    option_labels.update((str(setting.value), option_label(str(setting.value), True)))
+                    for option in setting.options:
+                        option_labels.update((str(option), option_label(str(option), True)))
+                elif setting.kind in ("action", "action_group"):
+                    for option in setting.options:
+                        option_labels.update((str(option), action_label(str(option), True)))
+                elif setting.kind == "text":
+                    text_values.add(str(setting.value))
+                elif setting.kind == "number":
+                    number_values.add(setting.display_value())
+
+        # 按“首页与顶/底栏 -> 详情与侧栏 -> 搜索页”优先序，每个字号只预热实际出现的字符集。
+        scoped_pages = (
+            (26, False, {"POLAR 终端", "POLAR TERMINAL", "搜索终端", "Search", "…"} | category_labels),
+            (22, False, {"‹  返回", "‹  BACK", "…"} | setting_names),
+            (19, False, {
+                "终端设置", "TERMINAL SETTINGS", "快捷键", "KEY BIND", " [ ]",
+                "搜索模块名称、设置与说明", "Search modules, settings and descriptions",
+                "项结果", "RESULTS", "0123456789 ",
+            } | keybinds),
+            (16, False, {ascii_chars, "POLAR-RM  /  default"} | setting_descriptions),
+            (18, False, {"中文 / EN", "EN / 中文", "0123456789…"} | text_values | module_descriptions | setting_descriptions),
+            (30, False, {"未找到匹配模块", "No matching modules", "…"} | module_names),
+            (40, True, module_names),
+            (22, True, {"已启用", "ENABLED", "已关闭", "DISABLED"}),
+            (17, False, {
+                "  /  ", "点击修改绑定 · 拖动开关可放入九格功能栏",
+                "Edit binding · Drag switch to a hotbar slot",
+            } | module_ids | category_labels),
+            (21, False, {
+                "0123456789.-+%/ [ ] 快捷键 KEY BIND 项设置 SETTINGS",
+            } | module_ids | module_descriptions | keybinds | number_values),
+            (18, True, {"ON", "OFF"}),
+            (20, False, {
+                " ›…", "尝试中文名称、模块 ID 或设置关键词", "Try a module ID or setting name",
+            } | option_labels),
+            (23, False, {
+                "此模块通过顶部开关与快捷键操作", "Use the module switch and key bind above",
+            } | module_names),
+            (23, True, module_names),
+            (15, False, {" / "} | category_labels | module_ids),
+            (38, True, {"搜索结果", "SEARCH RESULTS"} | module_names),
+            (24, False, module_descriptions),
+            (24, True, {"查看模块详情   ›", "MODULE DETAILS   ›"}),
+            (19.2, False, {"搜索", "Search"}),
+            (20.8, False, {"请输入文字", "Enter text", ascii_chars}),
+            (22.4, False, {"×"}),
+            (23.88, False, {"最近搜索", "RECENT SEARCHES"}),
+        )
+        for size, bold, labels in scoped_pages:
+            if labels:
                 yield ("text", ((self._wiki_font(size, bold),), labels, dpr), {"preserve_weight": True})
 
     def _image(self, name, x, y, w, h, alpha=1.0, clip=None, tint="#ffffff", *, rotation=0, softness_y=0):
@@ -257,7 +331,7 @@ class EndfieldWikiRenderer(JelloClickGuiRenderer):
         if not text or self.state.dropdown_key or getattr(self.host, "drag", None):
             return
         lines = self.wrapped_description(self._wiki_font(18), text, 420)
-        line_h = QFontMetricsF(self._wiki_font(18)).height()
+        line_h = self._wiki_metric(18).height()
         height = min(850, len(lines) * line_h + 30)
         x = max(24, min(1440, (self.host.hover_point.x()-self.ox)/self.s + 24))
         y = max(100, min(960-height, (self.host.hover_point.y()-self.oy)/self.s + 24))
@@ -270,8 +344,17 @@ class EndfieldWikiRenderer(JelloClickGuiRenderer):
         return cn if self.chinese else en
 
     def _elide(self, value, size, width):
-        return QFontMetricsF(self._wiki_font(size)).elidedText(
-            str(value), Qt.TextElideMode.ElideRight, max(1, width))
+        text = str(value)
+        clamped = max(1.0, float(width))
+        key = (text, round(size, 2), round(clamped, 1))
+        cached = self._wiki_elide_cache.get(key)
+        if cached is not None:
+            return cached
+        if len(self._wiki_elide_cache) >= 512:
+            self._wiki_elide_cache.clear()
+        elided = self._wiki_metric(size).elidedText(text, Qt.TextElideMode.ElideRight, clamped)
+        self._wiki_elide_cache[key] = elided
+        return elided
 
     def _background(self):
         draw_scene_ground(self)
@@ -329,7 +412,7 @@ class EndfieldWikiRenderer(JelloClickGuiRenderer):
     def _breadcrumbs(self, crumbs, left, right):
         source = self.pack["breadcrumbs"]
         size, spacing = source["font_size"], source["spacing"]
-        metrics = QFontMetricsF(self._wiki_font(size))
+        metrics = self._wiki_metric(size)
         paddings = [source["padding"]["normal" if i < len(crumbs) - 1 else "current"]
                     for i in range(len(crumbs))]
         widths = [metrics.horizontalAdvance(text) + p["m_Left"] + p["m_Right"]

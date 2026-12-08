@@ -243,6 +243,8 @@ class _GlyphAtlas:
     ratio: float
     sample_scale: float
     raster_scale: float
+    font_height: float | None = None
+    font_ascent: float | None = None
 
 
 @dataclass(frozen=True)
@@ -495,6 +497,14 @@ class ClickGuiGpuRenderer:
             return
         for source in sources:
             self._ensure_image_texture(str(Path(source).expanduser().resolve()))
+
+    def prewarm_image_steps(self, sources):
+        """Decode and upload UI sprites in bounded warmup turns."""
+        if not self.available:
+            return
+        for source in sources:
+            yield from self._ensure_image_texture_steps(str(Path(source).expanduser().resolve()))
+            yield
 
     @staticmethod
     def _uniform_locations(program: QOpenGLShaderProgram, names: tuple[str, ...]) -> dict[str, int]:
@@ -1070,6 +1080,14 @@ class ClickGuiGpuRenderer:
         self.draw_calls += 1
 
     def _ensure_image_texture(self, source: str) -> QOpenGLTexture:
+        steps = self._ensure_image_texture_steps(source)
+        while True:
+            try:
+                next(steps)
+            except StopIteration as result:
+                return result.value
+
+    def _ensure_image_texture_steps(self, source: str):
         cached = self.image_textures.get(source)
         if cached is not None:
             return cached
@@ -1078,7 +1096,22 @@ class ClickGuiGpuRenderer:
         image = QImage(source)
         if image.isNull():
             raise RuntimeError(f"ClickGUI image could not be loaded: {source}")
+        pixels = image.width() * image.height()
+        if pixels >= 512 * 512:
+            yield
+            cached = self.image_textures.get(source)
+            if cached is not None:
+                return cached
+            if self._atlas_locked:
+                raise RuntimeError("image texture mutation attempted during a render pass")
         image = image.convertToFormat(QImage.Format.Format_RGBA8888)
+        if pixels >= 1024 * 1024:
+            yield
+            cached = self.image_textures.get(source)
+            if cached is not None:
+                return cached
+            if self._atlas_locked:
+                raise RuntimeError("image texture mutation attempted during a render pass")
         texture = QOpenGLTexture(
             image,
             QOpenGLTexture.MipMapGeneration.DontGenerateMipMaps,
@@ -1111,39 +1144,51 @@ class ClickGuiGpuRenderer:
         )
         program.setUniformValue(uniforms["sourceTexture"], 0)
         self._bind_quad(program)
-        for command in commands:
-            self._apply_clip(functions, command.clip, width, height)
-            texture = self.image_textures.get(command.source)
-            if texture is None:
-                raise RuntimeError(f"ClickGUI image was not prepared: {command.source}")
-            if self._image_nearest.get(command.source, False) != command.nearest:
-                filtering = (
-                    QOpenGLTexture.Filter.Nearest
-                    if command.nearest
-                    else QOpenGLTexture.Filter.Linear
+        clip_unset = object()
+        last_clip = clip_unset
+        bound_texture = None
+        try:
+            for command in commands:
+                if last_clip is clip_unset or command.clip != last_clip:
+                    self._apply_clip(functions, command.clip, width, height)
+                    last_clip = command.clip
+                texture = self.image_textures.get(command.source)
+                if texture is None:
+                    raise RuntimeError(f"ClickGUI image was not prepared: {command.source}")
+                if self._image_nearest.get(command.source, False) != command.nearest:
+                    filtering = (
+                        QOpenGLTexture.Filter.Nearest
+                        if command.nearest
+                        else QOpenGLTexture.Filter.Linear
+                    )
+                    texture.setMinificationFilter(filtering)
+                    texture.setMagnificationFilter(filtering)
+                    self._image_nearest[command.source] = command.nearest
+                program.setUniformValue(
+                    uniforms["rect"],
+                    float(command.rect.left() * ratio),
+                    float(command.rect.top() * ratio),
+                    float(command.rect.width() * ratio),
+                    float(command.rect.height() * ratio),
                 )
-                texture.setMinificationFilter(filtering)
-                texture.setMagnificationFilter(filtering)
-                self._image_nearest[command.source] = command.nearest
-            program.setUniformValue(
-                uniforms["rect"],
-                float(command.rect.left() * ratio),
-                float(command.rect.top() * ratio),
-                float(command.rect.width() * ratio),
-                float(command.rect.height() * ratio),
-            )
-            red, green, blue, alpha = self._rgba(command.tint)
-            program.setUniformValue(uniforms["tint"], red, green, blue, alpha)
-            # PySide 的单值重载可能选择 uint；显式1f保留软边小数及负旋转角。
-            program.setUniformValue1f(uniforms["rotation"], math.radians(command.rotation_degrees))
-            program.setUniformValue1f(uniforms["softnessY"], float(command.softness_y * ratio))
-            functions.glActiveTexture(_GL_TEXTURE0)
-            texture.bind(0)
-            functions.glDrawArrays(_GL_TRIANGLE_STRIP, 0, 4)
-            texture.release()
-            self.draw_calls += 1
-        self._unbind_quad(program)
-        program.release()
+                red, green, blue, alpha = self._rgba(command.tint)
+                program.setUniformValue(uniforms["tint"], red, green, blue, alpha)
+                # PySide 的单值重载可能选择 uint；显式1f保留软边小数及负旋转角。
+                program.setUniformValue1f(uniforms["rotation"], math.radians(command.rotation_degrees))
+                program.setUniformValue1f(uniforms["softnessY"], float(command.softness_y * ratio))
+                if texture is not bound_texture:
+                    if bound_texture is not None:
+                        bound_texture.release()
+                    functions.glActiveTexture(_GL_TEXTURE0)
+                    texture.bind(0)
+                    bound_texture = texture
+                functions.glDrawArrays(_GL_TRIANGLE_STRIP, 0, 4)
+                self.draw_calls += 1
+        finally:
+            if bound_texture is not None:
+                bound_texture.release()
+            self._unbind_quad(program)
+            program.release()
 
     def _font_key(
         self,
@@ -1345,16 +1390,32 @@ class ClickGuiGpuRenderer:
                 item_area = item[2] * item[3]
                 if chunk and (len(chunk) >= self._SHAPED_PAGE_LINES
                               or area + item_area > self._SHAPED_PAGE_PIXELS):
-                    created.append(self._rasterize_shaped_page(chunk, padding, sample_scale, raster_scale))
+                    page = yield from self._rasterize_shaped_page_steps(
+                        chunk, padding, sample_scale, raster_scale,
+                    )
+                    created.append(page)
                     chunk, area = [], 0
                 chunk.append(item)
                 area += item_area
             if chunk:
-                created.append(self._rasterize_shaped_page(chunk, padding, sample_scale, raster_scale))
-        except Exception:
+                page = yield from self._rasterize_shaped_page_steps(
+                    chunk, padding, sample_scale, raster_scale,
+                )
+                created.append(page)
+        except BaseException:
             for page in created:
                 page.texture.destroy()
             raise
+
+        if self.shaped_atlases.get(key) is not current:
+            for page in created:
+                page.texture.destroy()
+            return (yield from self._shaped_atlas_steps(font, texts, raster_scale=raster_scale,
+                                                       preserve_weight=preserve_weight))
+        if self._atlas_locked:
+            for page in created:
+                page.texture.destroy()
+            raise RuntimeError("shaped text atlas mutation attempted during a render pass")
 
         pages = [*(current.pages if current is not None else ()), *created]
         # Evict whole untouched pages only. Coordinates and pixels on retained
@@ -1395,6 +1456,15 @@ class ClickGuiGpuRenderer:
 
     def _rasterize_shaped_page(self, prepared, padding, sample_scale, raster_scale):
         """Rasterize new lines only; publish the immutable texture atomically."""
+        steps = self._rasterize_shaped_page_steps(prepared, padding, sample_scale, raster_scale)
+        while True:
+            try:
+                next(steps)
+            except StopIteration as result:
+                return result.value
+
+    def _rasterize_shaped_page_steps(self, prepared, padding, sample_scale, raster_scale):
+        """Rasterize new lines in bounded CPU slices; publish texture atomically."""
         def pack(atlas_width: int):
             placements: list[tuple[int, int]] = []
             x = y = row_height = 0
@@ -1429,7 +1499,15 @@ class ClickGuiGpuRenderer:
         painter.setPen(QColor(255, 255, 255, 255))
         normalization_scale = max(0.25, sample_scale * raster_scale)
         lines: dict[str, _ShapedLine] = {}
-        for item, (atlas_x, atlas_y) in zip(prepared, placements):
+        for index, (item, (atlas_x, atlas_y)) in enumerate(zip(prepared, placements)):
+            if index and index % 8 == 0:
+                painter.end()
+                yield
+                painter.begin(image)
+                painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+                painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+                painter.setPen(QColor(255, 255, 255, 255))
             value, layout, cell_width, cell_height, advance, line_height, ascent = item
             layout.draw(painter, QPointF(atlas_x + padding + 1, atlas_y + padding + 1))
             lines[value] = _ShapedLine(
@@ -1447,6 +1525,8 @@ class ClickGuiGpuRenderer:
             )
         painter.end()
 
+        if self._atlas_locked:
+            raise RuntimeError("shaped text atlas mutation attempted during a render pass")
         texture = QOpenGLTexture(image, QOpenGLTexture.MipMapGeneration.DontGenerateMipMaps)
         try:
             texture.setMinificationFilter(QOpenGLTexture.Filter.Linear)
@@ -1629,6 +1709,8 @@ class ClickGuiGpuRenderer:
             self._pixel_ratio,
             sample_scale,
             raster_scale,
+            float(metrics.height()),
+            float(metrics.ascent()),
         )
         old = self.atlases.get(key)
         self.atlases[key] = published
@@ -1849,7 +1931,12 @@ class ClickGuiGpuRenderer:
 
     def _draw_text_batch(self, functions, commands: list[GpuText], atlas: _GlyphAtlas, width: int, height: int) -> None:
         assert self.text_program is not None
-        metrics = QFontMetricsF(atlas.raster_font)
+        if atlas.font_height is None or atlas.font_ascent is None:
+            metrics = QFontMetricsF(atlas.raster_font)
+            atlas.font_height = float(metrics.height())
+            atlas.font_ascent = float(metrics.ascent())
+        font_height = atlas.font_height
+        font_ascent = atlas.font_ascent
         ratio = self._pixel_ratio
         normalization_scale = max(0.25, atlas.sample_scale * atlas.raster_scale)
         packed = bytearray()
@@ -1866,7 +1953,7 @@ class ClickGuiGpuRenderer:
                 for char in command.text
                 if char in atlas.glyphs
             ) * draw_scale
-            line_height = min(rect.height(), metrics.height() / normalization_scale * draw_scale)
+            line_height = min(rect.height(), font_height / normalization_scale * draw_scale)
             if command.alignment & Qt.AlignmentFlag.AlignHCenter:
                 x = rect.center().x() - min(rect.width(), text_width) * 0.5
             elif command.alignment & Qt.AlignmentFlag.AlignRight:
@@ -1891,7 +1978,7 @@ class ClickGuiGpuRenderer:
             if snap:
                 x = float(round(x))
                 y = float(round(y))
-            baseline = y + metrics.ascent() / normalization_scale * draw_scale
+            baseline = y + font_ascent / normalization_scale * draw_scale
             if snap:
                 baseline = float(round(baseline))
             cursor = x
